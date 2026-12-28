@@ -1,0 +1,129 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AG_CPU_LEVEL: "2"
+  UPSTREAM_REF: 02adb2138d2c9a2228e9651ec6f33f35513fb0eb
+  LLVM_VERSION: 23.1.4
+  SDL_TAG: release-3.4.18
+  FFMPEG_TAG: n7.1.5
+  GLSLANG_TAG: 16.6.0
+  VULKAN_TAG: vulkan-sdk-1.4.341.0
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Meu repositório
+        uses: actions/checkout@v4
+        with:
+          path: meu
+
+      - name: Witch-Time com submódulos
+        run: |
+          git clone --recurse-submodules https://github.com/Zexyen/Witch-Time wt
+          git -C wt checkout "$UPSTREAM_REF"
+          git -C wt submodule update --init --recursive
+          cp meu/hostrt.c meu/plat_posix.c wt/affogato/runtime/
+
+      - name: Pacotes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build patchelf nasm libfreetype-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev \
+            libgl-dev libvulkan-dev
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: LLVM
+        run: |
+          v="$LLVM_VERSION"; major="${v%%.*}"; top="LLVM-$v-Linux-X64"
+          mkdir llvm
+          curl -sSfL "https://github.com/llvm/llvm-project/releases/download/llvmorg-$v/$top.tar.xz" |
+            tar -xJ --strip-components=1 -C llvm --wildcards "$top/bin/clang-$major" "$top/bin/lld" \
+              "$top/lib/clang/$major/include/*" \
+              "$top/lib/clang/$major/lib/x86_64-unknown-linux-gnu/libclang_rt.builtins.a"
+          ln -s clang-$major llvm/bin/clang
+          ln -s clang-$major llvm/bin/clang++
+          ln -s lld llvm/bin/ld.lld
+          echo "LLVM_ROOT=$PWD/llvm" >> "$GITHUB_ENV"
+
+      - name: SDL3
+        run: |
+          git clone --depth 1 --branch "$SDL_TAG" https://github.com/libsdl-org/SDL.git sdl
+          cmake -S sdl -B sdl-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/sdl3" \
+            -DCMAKE_INSTALL_LIBDIR=lib -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build sdl-build
+          cmake --install sdl-build
+
+      - name: FFmpeg
+        run: |
+          git clone --depth 1 --branch "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          prefix="$PWD/ffmpeg"
+          cd ffmpeg-src
+          ./configure --prefix="$prefix" --enable-shared --disable-static --enable-pic --disable-autodetect \
+            --disable-programs --disable-doc --disable-avdevice --disable-avfilter --disable-network \
+            --disable-encoders --disable-muxers --disable-debug
+          make -j"$(nproc)"
+          make install
+          for f in "$prefix"/lib/lib*.so.*.*; do patchelf --set-rpath '$ORIGIN' "$f"; done
+
+      - name: glslang
+        run: |
+          git clone --depth 1 --branch "$GLSLANG_TAG" https://github.com/KhronosGroup/glslang.git glslang-src
+          cmake -S glslang-src -B glslang-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/glslang" -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=OFF
+          cmake --build glslang-build
+          cmake --install glslang-build
+
+      - name: Vulkan-Headers
+        run: git clone --depth 1 --branch "$VULKAN_TAG" https://github.com/KhronosGroup/Vulkan-Headers.git vulkan-headers
+
+      - name: agbuild
+        run: cargo build --release --locked --manifest-path wt/affogato/tools/agbuild/Cargo.toml
+
+      - name: Runtime
+        run: |
+          mkdir prebuilt
+          for l in avformat avcodec swscale swresample avutil; do
+            so=$(readelf -d "ffmpeg/lib/lib$l.so" | sed -n 's/.*SONAME.*\[\(.*\)\]/\1/p')
+            cp -L "ffmpeg/lib/$so" prebuilt/
+          done
+          export CPATH="$PWD/sdl3/include:$PWD/ffmpeg/include:$PWD/vulkan-headers/include:$PWD/glslang/include"
+          export LIBRARY_PATH="$PWD/sdl3/lib:$PWD/ffmpeg/lib"
+          export AGBUILD_GLSLANG_LIBS="-Wl,--start-group $(echo "$PWD"/glslang/lib/*.a) -Wl,--end-group -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lm -lpthread -Wl,--exclude-libs,ALL"
+          out="$PWD/prebuilt"
+          cd wt
+          affogato/tools/agbuild/target/release/agbuild runtime --out "$out"
+
+      - name: Smoke test
+        run: |
+          lib="$PWD/sdl3/lib/libSDL3.so.0"
+          out="$PWD/prebuilt"
+          cd wt
+          affogato/tools/agbuild/target/release/agbuild smoke --prebuilt "$out" --lib "$lib"
+
+      - name: Empacotar
+        run: |
+          cp -L sdl3/lib/libSDL3.so.0 prebuilt/
+          cp wt/affogato/tools/agbuild/target/release/agbuild prebuilt/
+          tar -czf affogato-ps4-linux.tar.gz prebuilt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: affogato-ps4-linux
+          path: affogato-ps4-linux.tar.gz
+          if-no-files-found: error
