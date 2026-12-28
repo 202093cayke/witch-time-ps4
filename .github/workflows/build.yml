@@ -14,7 +14,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Clonar estrutura de toolchain e SDK do SMW (PS4)
-        run: |
+        run: |git clone --depth 1 https://github.com smw-ref
+        
           git clone --depth 1 https://github.com smw-ref
 
       - name: Instalar dependências de build e PacBrew OpenOrbis
