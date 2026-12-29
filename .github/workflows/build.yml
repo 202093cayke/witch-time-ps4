@@ -1,91 +1,293 @@
-name: Build PS4 RADV Test PKG
+name: build
 
 on:
   push:
-    branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  SMW_REF: 2e8c2adfac0675a960192336ca26249019eca489
+  SDK_URL: https://github.com/iHaiDeeZ/SMW/releases/download/sdk-1/SMW-PS4-SDK-1.tar.xz
+  SDK_SHA256: 15e7927cb01fa877c04ef59beca33907cb7fe3d39b035e3e296661c3a0f2e026
+
 jobs:
-  build-ps4-pkg:
+  pkg:
     runs-on: ubuntu-24.04
-
+    timeout-minutes: 30
     steps:
-      - name: Checkout do repositório atual
-        uses: actions/checkout@v4
-
-      - name: Clonar estrutura de toolchain e SDK do SMW (PS4)
-        run: |git clone --depth 1 https://github.com smw-ref
-        
-          git clone --depth 1 https://github.com smw-ref
-
-      - name: Instalar dependências de build e PacBrew OpenOrbis
+      - name: SMW, clang 21 e PacBrew
         run: |
-          cd smw-ref
-          sudo bash scripts/install-build-deps.sh
+          git clone https://github.com/iHaiDeeZ/SMW smw
+          git -C smw checkout "$SMW_REF"
+          sudo bash smw/scripts/install-build-deps.sh
 
-      - name: Baixar SDK pré-compilado (sysroot + Mesa RADV PS4)
+      - name: SDK (libc++ e RADV) e Vulkan-Headers
         run: |
-          cd smw-ref
-          bash scripts/seed-build-tree.sh || true
-          ls -la ~/smw-build || true
+          curl -sSfL "$SDK_URL" -o sdk.tar.xz
+          echo "$SDK_SHA256  sdk.tar.xz" | sha256sum -c -
+          tar -xJf sdk.tar.xz
+          git clone --depth 1 --branch v1.4.357 https://github.com/KhronosGroup/Vulkan-Headers vkh
 
-      - name: Criar programa mínimo de teste PS4 (VideoOut + RADV)
+      - name: Código do teste
         run: |
-          mkdir -p ps4-test/src
-          cat << 'EOF' > ps4-test/src/main.cpp
-          #include <stdio.h>
-          #include <unistd.h>
-          #include <orbis/VideoOut.h>
+          mkdir app
+          python3 - <<'PYEOF'
+          patch = open('smw/patches/wonder-ps4.patch', encoding='utf-8').read()
+          want = {'ps4_vk_wsi.cpp', 'ps4_vk_wsi.h', 'ps4_boot_screen.h', 'ps4_menu.h'}
+          for part in patch.split('diff --git ')[1:]:
+              name = part.split()[1].split('/')[-1]
+              if name in want:
+                  lines = [l[1:] for l in part.split('\n') if l.startswith('+') and not l.startswith('+++')]
+                  open('app/' + name, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+                  want.remove(name)
+          assert not want, want
+          PYEOF
+          cat > app/main.cpp <<'CPPEOF'
+          // Witch-Time Test: VideoOut + RADV (SMW's ps4_vk_wsi.cpp), a screen that changes colour. Log: /data/WTCH00001.log
+          #include "ps4_boot_screen.h"
+          #include "ps4_menu.h"
+          #include "ps4_vk_wsi.h"
+          #define VK_NO_PROTOTYPES
+          #include <vulkan/vulkan.h>
           #include <orbis/Sysmodule.h>
+          #include <orbis/VideoOut.h>
+          #include <orbis/libkernel.h>
+          #include <cstdarg>
+          #include <cstdio>
+          #include <nx/runtime.h>
+
+          void nx::log(const char* fmt, ...) {
+              FILE* f = std::fopen("/data/WTCH00001.log", "a");
+              if (!f) return;
+              va_list ap;
+              va_start(ap, fmt);
+              std::vfprintf(f, fmt, ap);
+              va_end(ap);
+              std::fputc('\n', f);
+              std::fclose(f);
+          }
+
+          // What ps4_vk_wsi.cpp takes from SMW's boot screen and quick menu: only VideoOut is real here.
+          namespace nx::plat::ps4 {
+          static int g_video = -1;
+          static OrbisKernelEqueue g_queue;
+          int video_out() {
+              if (g_video >= 0) return g_video;
+              g_video = sceVideoOutOpen(0xff, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
+              if (g_video < 0) return g_video;
+              sceKernelCreateEqueue(&g_queue, "flip");
+              sceVideoOutAddFlipEvent(g_queue, g_video, nullptr);
+              sceVideoOutSetFlipRate(g_video, 0);
+              return g_video;
+          }
+          void* video_out_flip_queue() { return &g_queue; }
+          void boot_screen_stop() {}
+          void boot_note_graphics() {}
+          int settings_frame_counter() { return 0; }
+          void counter_label(uint8_t*, uint32_t, uint32_t, double, double) {}
+          bool menu_requested() { return false; }
+          void menu_run(const uint8_t*, uint32_t, int, int, int64_t) {}
+          }
+
+          #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { nx::log("FAIL %s = %d", #x, int(r_)); for (;;) sceKernelUsleep(1000000); } nx::log("ok %s", #x); } while (0)
+          #define IFN(n) auto n = reinterpret_cast<PFN_##n>(gipa(instance, #n))
+          #define DFN(n) auto n = reinterpret_cast<PFN_##n>(gdpa(device, #n))
 
           int main() {
-              sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT);
-              int handle = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
-              printf("Witch-Time PS4 Test iniciado! VideoOut handle = %d\n", handle);
-              while (true) {
-                  sleep(1);
+              nx::log("start");
+              sceSysmoduleLoadModuleInternal(OrbisSysModuleInternal(0x80000010));  // SystemService
+              sceSysmoduleLoadModuleInternal(OrbisSysModuleInternal(0x80000022));  // VideoOut
+              auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(nx::plat::ps4::vk_get_instance_proc_addr());
+              VkInstance instance = VK_NULL_HANDLE;
+              auto vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+              const char* iext[] = {"VK_KHR_surface", "VK_EXT_headless_surface"};
+              VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+              app.apiVersion = VK_API_VERSION_1_1;
+              VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+              ici.pApplicationInfo = &app;
+              ici.enabledExtensionCount = 2;
+              ici.ppEnabledExtensionNames = iext;
+              CHECK(vkCreateInstance(&ici, nullptr, &instance));
+
+              IFN(vkEnumeratePhysicalDevices);
+              IFN(vkCreateDevice);
+              IFN(vkGetDeviceProcAddr);
+              IFN(vkCreateHeadlessSurfaceEXT);
+              uint32_t count = 1;
+              VkPhysicalDevice gpu = VK_NULL_HANDLE;
+              vkEnumeratePhysicalDevices(instance, &count, &gpu);
+              if (!gpu) { nx::log("FAIL: no GPU"); for (;;) sceKernelUsleep(1000000); }
+              float priority = 1.0f;
+              VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+              qci.queueCount = 1;
+              qci.pQueuePriorities = &priority;
+              const char* dext[] = {"VK_KHR_swapchain"};
+              VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+              dci.queueCreateInfoCount = 1;
+              dci.pQueueCreateInfos = &qci;
+              dci.enabledExtensionCount = 1;
+              dci.ppEnabledExtensionNames = dext;
+              VkDevice device = VK_NULL_HANDLE;
+              CHECK(vkCreateDevice(gpu, &dci, nullptr, &device));
+              auto gdpa = vkGetDeviceProcAddr;
+
+              DFN(vkGetDeviceQueue); DFN(vkCreateSwapchainKHR); DFN(vkGetSwapchainImagesKHR); DFN(vkAcquireNextImageKHR);
+              DFN(vkQueuePresentKHR); DFN(vkQueueSubmit); DFN(vkCreateCommandPool); DFN(vkAllocateCommandBuffers);
+              DFN(vkCreateFence); DFN(vkWaitForFences); DFN(vkResetFences); DFN(vkBeginCommandBuffer); DFN(vkEndCommandBuffer);
+              DFN(vkCmdPipelineBarrier); DFN(vkCmdClearColorImage); DFN(vkResetCommandBuffer);
+
+              VkSurfaceKHR surface = VK_NULL_HANDLE;
+              VkHeadlessSurfaceCreateInfoEXT hci{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+              CHECK(vkCreateHeadlessSurfaceEXT(instance, &hci, nullptr, &surface));
+              VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+              sci.surface = surface;
+              sci.minImageCount = 3;
+              sci.imageFormat = VK_FORMAT_R8G8B8A8_UNORM;
+              sci.imageExtent = {1920, 1080};
+              sci.imageArrayLayers = 1;
+              sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+              sci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+              sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+              sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+              VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+              CHECK(vkCreateSwapchainKHR(device, &sci, nullptr, &swapchain));
+              VkImage images[4];
+              uint32_t n = 4;
+              CHECK(vkGetSwapchainImagesKHR(device, swapchain, &n, images));
+
+              VkQueue queue;
+              vkGetDeviceQueue(device, 0, 0, &queue);
+              VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+              pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+              VkCommandPool pool;
+              CHECK(vkCreateCommandPool(device, &pci, nullptr, &pool));
+              VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+              cai.commandPool = pool;
+              cai.commandBufferCount = 1;
+              VkCommandBuffer cb;
+              CHECK(vkAllocateCommandBuffers(device, &cai, &cb));
+              VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+              VkFence fence;
+              CHECK(vkCreateFence(device, &fci, nullptr, &fence));
+
+              const VkClearColorValue colors[] = {{{0.6f, 0.0f, 0.1f, 1}}, {{0.0f, 0.4f, 0.1f, 1}}, {{0.0f, 0.1f, 0.6f, 1}}};
+              for (uint64_t frame = 0;; frame++) {
+                  uint32_t i = 0;
+                  vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &i);
+                  vkResetCommandBuffer(cb, 0);
+                  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                  vkBeginCommandBuffer(cb, &bi);
+                  VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                  b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                  b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                  b.image = images[i];
+                  b.subresourceRange = range;
+                  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                  vkCmdClearColorImage(cb, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colors[(frame / 120) % 3], 1, &range);
+                  b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                  b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+                  b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                  b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                  vkEndCommandBuffer(cb);
+                  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                  si.commandBufferCount = 1;
+                  si.pCommandBuffers = &cb;
+                  vkQueueSubmit(queue, 1, &si, fence);
+                  vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+                  vkResetFences(device, 1, &fence);
+                  VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                  pi.swapchainCount = 1;
+                  pi.pSwapchains = &swapchain;
+                  pi.pImageIndices = &i;
+                  vkQueuePresentKHR(queue, &pi);
               }
-              return 0;
           }
-          EOF
 
-      - name: Compilar eboot.bin para PS4 (btver2 / Jaguar)
+          // port/ps4_crashlog.cpp refers to it weakly; create-fself wants it defined.
+          extern "C" void ps4_crash_guest_info() {}
+          CPPEOF
+          cat > app/build.sh <<'SHEOF'
+          #!/usr/bin/env bash
+          # Compiles the test eboot with the toolchain files, port/ and SDK of SMW. Env: SMW SDK OO VKH [CLANG_VER]
+          set -euo pipefail
+          V="${CLANG_VER:-21}"
+          export PS4_SYSROOT="$SDK/sysroot" OPENORBIS="$OO" CLANG_VER="$V" PSB="$PWD"
+          source "$SMW/toolchain/env.sh"
+          CF=($PS4_BASE_FLAGS -march=btver2 -O2 -isystem "$PS4_SYSROOT/include" -I "$PWD" -I "$SMW/port" -I "$VKH/include")
+          CXXF=(-std=c++20 -nostdinc++ -isystem "$PS4_SYSROOT/include/c++/v1")
+          mkdir -p obj eboot nx
+          printf '#pragma once\nnamespace nx { void log(const char* fmt, ...); }\n' > nx/runtime.h
+          for s in main.cpp ps4_vk_wsi.cpp "$SMW"/port/ps4_{runtime,crashlog,sampler,net,netfs}.cpp; do
+              echo "CXX $(basename "$s")"
+              "$PS4_CXX" "${CXXF[@]}" "${CF[@]}" -c "$s" -o "obj/$(basename "$s").o"
+          done
+          for s in "$SMW"/port/ps4_{dlmalloc,string,random}.c "$SMW/port/ps4_crt1.S"; do
+              echo "CC $(basename "$s")"
+              "$PS4_CC" "${CF[@]}" -c "$s" -o "obj/$(basename "$s").o"
+          done
+          # the linker script, with the same fixes as toolchain/ps4-love-style.cmake
+          sed -e 's/\*(\.init_array);/KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*))); KEEP(*(.init_array));/' \
+              -e 's/\*(\.data)/*(.data .data.*)/' -e 's/\*(\.tdata)/*(.tdata .tdata.*)/' -e 's/\*(\.tbss)/*(.tbss .tbss.*)/' \
+              "$OO/link.x" > ps4-link.x
+          M="$SDK/build/mesa/src"
+          MESA=()
+          for l in amd/vulkan/libvulkan_radeon amd/common/libamd_common amd/compiler/libaco amd/addrlib/libaddrlib \
+              vulkan/util/libvulkan_util compiler/spirv/libvtn compiler/nir/libnir compiler/libcompiler util/libxmlconfig \
+              util/libmesa_util util/libmesa_util_simd util/libmesa_util_clflush util/libmesa_util_clflushopt \
+              util/libparson util/blake3/libblake3 c11/impl/libmesa_util_c11; do MESA+=("$M/$l.a"); done
+          WRAPS=()
+          for f in malloc free calloc realloc memalign __memalign pthread_once mmap clock_gettime pthread_create getaddrinfo \
+              open close read _read readv _readv pread lseek fstat stat getdents; do WRAPS+=("--wrap=$f"); done
+          EXTRA=()
+          for f in "$OO"/lib/libunwind.a "$OO"/lib/libclang_rt.builtins-x86_64.a "$PS4_SYSROOT"/lib/libzstd.a; do [ -f "$f" ] && EXTRA+=("$f"); done
+          echo LINK
+          "$PS4_LD" -m elf_x86_64 -pie --script ps4-link.x --eh-frame-hdr "${WRAPS[@]}" -o witch.elf \
+              obj/*.o -L"$PS4_SYSROOT/lib" -L"$OO/lib" -L"$OO/usr/lib" \
+              --whole-archive "${MESA[@]}" --no-whole-archive \
+              --start-group "$PS4_SYSROOT"/lib/lib{c++,c++abi,nfs,smb2,z}.a "${EXTRA[@]}" -lc -lkernel -lSceLibcInternal --end-group \
+              -lSceSysmodule -lSceSystemService -lSceUserService -lSceVideoOut -lSceNet
+          OO_PS4_TOOLCHAIN="$OO" "$(ls "$OO"/bin/create-fself "$OO"/bin/linux/create-fself 2>/dev/null | head -1)" \
+              -in=witch.elf -out=witch.oelf --eboot eboot/eboot.bin --paid 0x3800000000000035 \
+              --authinfo 000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+          cmake -DOELF="$PWD/witch.oelf" -P "$SMW/toolchain/check-oelf.cmake"
+          SHEOF
+          cat > app/icon.py <<'ICONEOF'
+          from PIL import Image, ImageDraw
+          im = Image.new("RGB", (512, 512), (20, 16, 40))
+          d = ImageDraw.Draw(im)
+          d.ellipse((106, 106, 406, 406), outline=(200, 40, 90), width=24)
+          d.line((256, 256, 256, 150), fill=(240, 240, 240), width=18)
+          d.line((256, 256, 340, 256), fill=(240, 240, 240), width=18)
+          im.save("stage/sce_sys/icon0.png")
+          ICONEOF
+
+      - name: Compilar eboot.bin
         run: |
-          export PATH="/opt/pacbrew/ps4/openorbis/bin:$PATH"
-          clang++-21 \
-            -target x86_64-pc-freebsd12-elf \
-            -march=btver2 \
-            -fPIC -O2 \
-            -I/opt/pacbrew/ps4/openorbis/include \
-            -L/opt/pacbrew/ps4/openorbis/lib \
-            -Wl,-T,/opt/pacbrew/ps4/openorbis/link.x \
-            ps4-test/src/main.cpp \
-            -lSceVideoOut -lSceSysmodule -lc -lc++ \
-            -o ps4-test/test.elf
+          cd app
+          SMW="$GITHUB_WORKSPACE/smw" SDK="$GITHUB_WORKSPACE/smw-ps4-sdk" VKH="$GITHUB_WORKSPACE/vkh" \
+            OO=/opt/pacbrew/ps4/openorbis bash build.sh
 
-          create-fself -in=ps4-test/test.elf -out=ps4-test/eboot.bin
-
-      - name: Empacotar em .pkg instalável no GoldHEN
+      - name: Montar o .pkg
         run: |
-          export PATH="/opt/pacbrew/ps4/openorbis/bin:$PATH"
-          mkdir -p ps4-test/pkg/sce_sys
-          cp ps4-test/eboot.bin ps4-test/pkg/eboot.bin
-          cp smw-ref/sce_sys/icon0.png ps4-test/pkg/sce_sys/icon0.png || true
+          # O PkgTool.Core do toolchain precisa do OpenSSL 1.1, que o Ubuntu 24.04 não traz.
+          curl -sSfLO https://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
+          echo "09ee28588a1fb5613ddc6c26a992d5a76931b3cf22c022930da413a5e580599e  libssl1.1_1.1.1f-1ubuntu2_amd64.deb" | sha256sum -c -
+          dpkg -x libssl1.1_1.1.1f-1ubuntu2_amd64.deb ssl11
+          cd app
+          mkdir -p stage/sce_sys
+          cp eboot/eboot.bin stage/
+          /usr/bin/python3 icon.py
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/ssl11/usr/lib/x86_64-linux-gnu" \
+            SFO_STYLE=plain NO_RIGHT_SPRX=1 DOLPHIN_PS4_MODULES_DIR=/nonexistent \
+            bash "$GITHUB_WORKSPACE/smw/scripts/make-pkg.sh" stage WTCH00001 "Witch-Time Test" 01.00 WITCHTIMETEST out
 
-          orbis-pub-cmd sfo_create \
-            --title "Witch-Time PS4 Test" \
-            --title-id "WTCH00001" \
-            --content-id "IV0000-WTCH00001_00-WITCHTIMEPS4TEST" \
-            --version "01.00" \
-            --category "gd" \
-            ps4-test/pkg/sce_sys/param.sfo
-
-          create-gp4 -out=ps4-test/test.gp4 -content-id="IV0000-WTCH00001_00-WITCHTIMEPS4TEST" -files="eboot.bin sce_sys/param.sfo" ps4-test/pkg
-          PkgTool.Core pkg_build ps4-test/test.gp4 ps4-test/
-
-      - name: Disponibilizar .pkg para download (Artifact)
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: WitchTime-PS4-Test-PKG
-          path: ps4-test/*.pkg
-
+          name: witch-time-test-pkg
+          path: app/out/*.pkg
+          if-no-files-found: error
