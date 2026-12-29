@@ -104,8 +104,52 @@ jobs:
           #define IFN(n) auto n = reinterpret_cast<PFN_##n>(gipa(instance, #n))
           #define DFN(n) auto n = reinterpret_cast<PFN_##n>(gdpa(device, #n))
 
+          // Etapa 2: can the PS4 map memory at the addresses the Witch-Time runtime uses (hostrt.h, sdklift.h)?
+          static bool try_map(const char* name, uint64_t addr, size_t size) {
+              constexpr int kFixed = 0x10, kNoOverwrite = 0x80, kCpuRw = 0x3, kWbOnion = 0;
+              constexpr size_t kAlign = 2 << 20;
+              void* at = reinterpret_cast<void*>(addr);
+              int r = sceKernelReserveVirtualRange(&at, size, kFixed | kNoOverwrite, kAlign);
+              if (r != 0 || at != reinterpret_cast<void*>(addr)) {
+                  nx::log("map %s 0x%llx: reserve failed %x (got %p)", name, (unsigned long long)addr, unsigned(r), at);
+                  return false;
+              }
+              off_t phys = 0;
+              r = sceKernelAllocateDirectMemory(0, off_t(sceKernelGetDirectMemorySize()), size, kAlign, kWbOnion, &phys);
+              if (r != 0) {
+                  nx::log("map %s: no direct memory %x", name, unsigned(r));
+                  sceKernelMunmap(at, size);
+                  return false;
+              }
+              r = sceKernelMapDirectMemory(&at, size, kCpuRw, kFixed, phys, kAlign);
+              bool ok = r == 0 && at == reinterpret_cast<void*>(addr);
+              if (ok) {  // one word in every 16 KiB page, written then read back
+                  for (size_t o = 0; o < size; o += 0x4000) *reinterpret_cast<volatile uint64_t*>(addr + o) = addr + o;
+                  for (size_t o = 0; o < size; o += 0x4000) ok = ok && *reinterpret_cast<volatile uint64_t*>(addr + o) == addr + o;
+              }
+              nx::log("map %s 0x%llx %llu MiB: %s (%x)", name, (unsigned long long)addr, (unsigned long long)(size >> 20), ok ? "OK" : "FAILED", unsigned(r));
+              sceKernelMunmap(reinterpret_cast<void*>(addr), size);
+              sceKernelReleaseDirectMemory(phys, size);
+              return ok;
+          }
+
+          // 0 = green: every address as on PC. 1 = blue: the image fits, the others need the low (Android) addresses. 2 = red.
+          static int memory_test() {
+              const bool image = try_map("GUEST_BASE", 0x7100000000ULL, 128u << 20);
+              bool high = try_map("IMPORT_BASE", 0x7300000000ULL, 16u << 20);
+              high = try_map("HOSTFN_BASE", 0x7400000000ULL, 16u << 20) && high;
+              high = try_map("SDK_BASE", 0x7500000000ULL, 64u << 20) && high;
+              bool low = try_map("IMPORT_BASE low", 0x1300000000ULL, 16u << 20);
+              low = try_map("HOSTFN_BASE low", 0x1400000000ULL, 16u << 20) && low;
+              low = try_map("SDK_BASE low", 0x1500000000ULL, 64u << 20) && low;
+              const int result = !image ? 2 : high ? 0 : low ? 1 : 2;
+              nx::log("memory test result: %s", result == 0 ? "GREEN" : result == 1 ? "BLUE" : "RED");
+              return result;
+          }
+
           int main() {
               nx::log("start");
+              const int memory = memory_test();
               sceSysmoduleLoadModuleInternal(OrbisSysModuleInternal(0x80000010));  // SystemService
               sceSysmoduleLoadModuleInternal(OrbisSysModuleInternal(0x80000022));  // VideoOut
               auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(nx::plat::ps4::vk_get_instance_proc_addr());
@@ -181,8 +225,8 @@ jobs:
               VkFence fence;
               CHECK(vkCreateFence(device, &fci, nullptr, &fence));
 
-              const VkClearColorValue colors[] = {{{0.6f, 0.0f, 0.1f, 1}}, {{0.0f, 0.4f, 0.1f, 1}}, {{0.0f, 0.1f, 0.6f, 1}}};
-              for (uint64_t frame = 0;; frame++) {
+              const VkClearColorValue colors[] = {{{0.0f, 0.5f, 0.1f, 1}}, {{0.0f, 0.1f, 0.6f, 1}}, {{0.6f, 0.0f, 0.0f, 1}}};
+              for (;;) {
                   uint32_t i = 0;
                   vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &i);
                   vkResetCommandBuffer(cb, 0);
@@ -196,7 +240,7 @@ jobs:
                   b.image = images[i];
                   b.subresourceRange = range;
                   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-                  vkCmdClearColorImage(cb, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colors[(frame / 120) % 3], 1, &range);
+                  vkCmdClearColorImage(cb, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colors[memory], 1, &range);
                   b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                   b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
                   b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -297,7 +341,7 @@ jobs:
           /usr/bin/python3 icon.py
           LD_LIBRARY_PATH="$GITHUB_WORKSPACE/ssl11/usr/lib/x86_64-linux-gnu" \
             SFO_STYLE=plain NO_RIGHT_SPRX=1 DOLPHIN_PS4_MODULES_DIR=/nonexistent \
-            bash "$GITHUB_WORKSPACE/smw/scripts/make-pkg.sh" stage WTCH00001 "Witch-Time Test" 01.00 WITCHTIMETEST out
+            bash "$GITHUB_WORKSPACE/smw/scripts/make-pkg.sh" stage WTCH00001 "Witch-Time Test" 01.01 WITCHTIMETEST out
 
       - uses: actions/upload-artifact@v4
         with:
@@ -310,4 +354,3 @@ jobs:
         with:
           name: log-do-erro
           path: build.log
-
