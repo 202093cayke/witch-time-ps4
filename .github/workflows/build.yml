@@ -36,6 +36,9 @@ jobs:
           echo "$SDK_SHA256  sdk.tar.xz" | sha256sum -c -
           tar -xJf sdk.tar.xz
           git clone --depth 1 --branch v1.4.357 https://github.com/KhronosGroup/Vulkan-Headers vkh
+          git clone --recurse-submodules https://github.com/Zexyen/Witch-Time wt
+          git -C wt checkout 02adb2138d2c9a2228e9651ec6f33f35513fb0eb
+          git -C wt submodule update --init --recursive
 
       - name: Código do teste
         run: |
@@ -104,52 +107,12 @@ jobs:
           #define IFN(n) auto n = reinterpret_cast<PFN_##n>(gipa(instance, #n))
           #define DFN(n) auto n = reinterpret_cast<PFN_##n>(gdpa(device, #n))
 
-          // Etapa 2: can the PS4 map memory at the addresses the Witch-Time runtime uses (hostrt.h, sdklift.h)?
-          static bool try_map(const char* name, uint64_t addr, size_t size) {
-              constexpr int kFixed = 0x10, kNoOverwrite = 0x80, kCpuRw = 0x3, kWbOnion = 0;
-              constexpr size_t kAlign = 2 << 20;
-              void* at = reinterpret_cast<void*>(addr);
-              int r = sceKernelReserveVirtualRange(&at, size, kFixed | kNoOverwrite, kAlign);
-              if (r != 0 || at != reinterpret_cast<void*>(addr)) {
-                  nx::log("map %s 0x%llx: reserve failed %x (got %p)", name, (unsigned long long)addr, unsigned(r), at);
-                  return false;
-              }
-              off_t phys = 0;
-              r = sceKernelAllocateDirectMemory(0, off_t(sceKernelGetDirectMemorySize()), size, kAlign, kWbOnion, &phys);
-              if (r != 0) {
-                  nx::log("map %s: no direct memory %x", name, unsigned(r));
-                  sceKernelMunmap(at, size);
-                  return false;
-              }
-              r = sceKernelMapDirectMemory(&at, size, kCpuRw, kFixed, phys, kAlign);
-              bool ok = r == 0 && at == reinterpret_cast<void*>(addr);
-              if (ok) {  // one word in every 16 KiB page, written then read back
-                  for (size_t o = 0; o < size; o += 0x4000) *reinterpret_cast<volatile uint64_t*>(addr + o) = addr + o;
-                  for (size_t o = 0; o < size; o += 0x4000) ok = ok && *reinterpret_cast<volatile uint64_t*>(addr + o) == addr + o;
-              }
-              nx::log("map %s 0x%llx %llu MiB: %s (%x)", name, (unsigned long long)addr, (unsigned long long)(size >> 20), ok ? "OK" : "FAILED", unsigned(r));
-              sceKernelMunmap(reinterpret_cast<void*>(addr), size);
-              sceKernelReleaseDirectMemory(phys, size);
-              return ok;
-          }
-
-          // 0 = green: every address as on PC. 1 = blue: the image fits, the others need the low (Android) addresses. 2 = red.
-          static int memory_test() {
-              const bool image = try_map("GUEST_BASE", 0x7100000000ULL, 128u << 20);
-              bool high = try_map("IMPORT_BASE", 0x7300000000ULL, 16u << 20);
-              high = try_map("HOSTFN_BASE", 0x7400000000ULL, 16u << 20) && high;
-              high = try_map("SDK_BASE", 0x7500000000ULL, 64u << 20) && high;
-              bool low = try_map("IMPORT_BASE low", 0x1300000000ULL, 16u << 20);
-              low = try_map("HOSTFN_BASE low", 0x1400000000ULL, 16u << 20) && low;
-              low = try_map("SDK_BASE low", 0x1500000000ULL, 64u << 20) && low;
-              const int result = !image ? 2 : high ? 0 : low ? 1 : 2;
-              nx::log("memory test result: %s", result == 0 ? "GREEN" : result == 1 ? "BLUE" : "RED");
-              return result;
-          }
+          extern "C" int engine_test(void (*log)(const char*));
+          static void engine_log(const char* line) { nx::log("%s", line); }
 
           int main() {
               nx::log("start");
-              const int memory = memory_test();
+              const int memory = engine_test(engine_log);
               sceSysmoduleLoadModuleInternal(OrbisSysModuleInternal(0x80000010));  // SystemService
               sceSysmoduleLoadModuleInternal(OrbisSysModuleInternal(0x80000022));  // VideoOut
               auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(nx::plat::ps4::vk_get_instance_proc_addr());
@@ -283,6 +246,17 @@ jobs:
               echo "CC $(basename "$s")"
               "$PS4_CC" "${CF[@]}" -c "$s" -o "obj/$(basename "$s").o"
           done
+          echo "CC plat_posix.c (motor do Witch-Time)"
+          R="$WT/affogato/runtime"
+          cp "$R/plat_posix.c" plat_posix.c
+          cp /usr/include/linux/userfaultfd.h compat/linux/userfaultfd.h
+          # no PS4 não há userfaultfd, e os números de chamada de sistema do Linux são outros
+          sed -i 's/g_uffd = getenv("AG_NO_UFFD") ? -1 : (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);/g_uffd = -1;/; s/t = (DWORD)syscall(SYS_gettid);/t = (DWORD)(uintptr_t)pthread_self();/' plat_posix.c
+          ! grep -n 'syscall(' plat_posix.c
+          for s in plat_posix.c memtest.c; do
+              "$PS4_CC" "${CF[@]}" -ffunction-sections -fdata-sections -fshort-wchar '-D__declspec(x)=' -D__stdcall= -D__cdecl= \
+                  -include shim.h -isystem compat -I "$R/posix" -I "$R" -c "$s" -o "obj/$s.o"
+          done
           # the linker script, with the same fixes as toolchain/ps4-love-style.cmake
           sed -e 's/\*(\.init_array);/KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*))); KEEP(*(.init_array));/' \
               -e 's/\*(\.data)/*(.data .data.*)/' -e 's/\*(\.tdata)/*(.tdata .tdata.*)/' -e 's/\*(\.tbss)/*(.tbss .tbss.*)/' \
@@ -318,39 +292,72 @@ jobs:
           d.line((256, 256, 340, 256), fill=(240, 240, 240), width=18)
           im.save("stage/sce_sys/icon0.png")
           ICONEOF
+          mkdir -p app/compat/linux
+          cat > app/memtest.c <<'MEMEOF'
+          /* Etapa 3: a peça de memória do próprio Witch-Time (plat_posix.c) no PS4. Ela avisa quais páginas foram escritas?
+           * 0 = verde (avisou certo nas 3 rodadas), 1 = azul (avisou errado), 2 = vermelho (não conseguiu a memória). */
+          #include <signal.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include "plat.h"
+          int plat_ww_fault(uintptr_t a);
+          const char __ehdr_start = 0; /* o linker script do PS4 não cria este símbolo */
 
-      - name: Compilar eboot.bin
-        run: |
-          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          echo "===== ETAPA: Compilar eboot.bin ====="
-          cd app
-          SMW="$GITHUB_WORKSPACE/smw" SDK="$GITHUB_WORKSPACE/smw-ps4-sdk" VKH="$GITHUB_WORKSPACE/vkh" \
-            OO=/opt/pacbrew/ps4/openorbis bash build.sh
+          static void on_fault(int sig, siginfo_t *info, void *uc) {
+              (void)uc;
+              if (plat_ww_fault((uintptr_t)info->si_addr)) return;
+              signal(sig, SIG_DFL); /* falha de verdade: deixa o programa fechar */
+          }
 
-      - name: Montar o .pkg
-        run: |
-          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          echo "===== ETAPA: Montar o .pkg ====="
-          # O PkgTool.Core do toolchain precisa do OpenSSL 1.1, que o Ubuntu 24.04 não traz.
-          curl -sSfLO https://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
-          echo "09ee28588a1fb5613ddc6c26a992d5a76931b3cf22c022930da413a5e580599e  libssl1.1_1.1.1f-1ubuntu2_amd64.deb" | sha256sum -c -
-          dpkg -x libssl1.1_1.1.1f-1ubuntu2_amd64.deb ssl11
-          cd app
-          mkdir -p stage/sce_sys
-          cp eboot/eboot.bin stage/
-          /usr/bin/python3 icon.py
-          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/ssl11/usr/lib/x86_64-linux-gnu" \
-            SFO_STYLE=plain NO_RIGHT_SPRX=1 DOLPHIN_PS4_MODULES_DIR=/nonexistent \
-            bash "$GITHUB_WORKSPACE/smw/scripts/make-pkg.sh" stage WTCH00001 "Witch-Time Test" 01.01 WITCHTIMETEST out
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: witch-time-test-pkg
-          path: app/out/*.pkg
-          if-no-files-found: error
-      - name: Guardar o log do erro
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: log-do-erro
-          path: build.log
+          int engine_test(void (*log)(const char *)) {
+              enum { SIZE = 1 << 20, PAGES = SIZE / 4096 };
+              struct sigaction sa;
+              char line[128];
+              memset(&sa, 0, sizeof sa);
+              sa.sa_sigaction = on_fault;
+              sa.sa_flags = SA_SIGINFO;
+              sigemptyset(&sa.sa_mask);
+              sigaction(SIGSEGV, &sa, 0);
+              sigaction(SIGBUS, &sa, 0);
+              log("engine: VirtualAlloc");
+              volatile char *p = VirtualAlloc(0, SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+              if (!p) { log("engine: VirtualAlloc falhou"); return 2; }
+              void *list[PAGES];
+              ULONG_PTR count = PAGES;
+              ULONG gran;
+              if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)p, SIZE, list, &count, &gran)) { log("engine: GetWriteWatch falhou"); return 1; }
+              const int pages[3] = {5, 100, 200};
+              int good = 1;
+              for (int round = 0; round < 3; round++) {
+                  snprintf(line, sizeof line, "engine: rodada %d, escrevendo na pagina %d", round, pages[round]);
+                  log(line);
+                  p[pages[round] * 4096] = 1;
+                  count = PAGES;
+                  if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)p, SIZE, list, &count, &gran)) return 1;
+                  int seen[3] = {0, 0, 0};
+                  for (ULONG_PTR k = 0; k < count; k++)
+                      for (int i = 0; i < 3; i++)
+                          if ((char *)list[k] == (char *)p + pages[i] * 4096) seen[i] = 1;
+                  for (int i = 0; i < 3; i++) good = good && seen[i] == (i == round);
+                  snprintf(line, sizeof line, "engine: %u paginas marcadas, vistas %d %d %d", (unsigned)count, seen[0], seen[1], seen[2]);
+                  log(line);
+              }
+              log(good ? "engine: VERDE" : "engine: AZUL");
+              return good ? 0 : 1;
+          }
+          MEMEOF
+          cat > app/shim.h <<'SHIMEOF'
+          /* só para medir: constantes do Linux que os headers do PS4 não têm; a versão real vai na camada de plataforma */
+          #include <sys/mman.h>
+          #ifndef MAP_FIXED_NOREPLACE
+          #define MAP_FIXED_NOREPLACE 0x100000
+          #endif
+          #ifndef MAP_NORESERVE
+          #define MAP_NORESERVE 0
+          #endif
+          SHIMEOF
+          printf '#pragma once\n#include <sys/ioctl.h>\n' > app/compat/linux/fs.h
+          cat > app/compat/linux/types.h <<'TYPEOF'
+          #pragma once
+          #include <stdint
