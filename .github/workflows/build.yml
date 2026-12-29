@@ -19,16 +19,12 @@ jobs:
     steps:
       - name: SMW, clang 21 e PacBrew
         run: |
-          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          echo "===== ETAPA: SMW, clang 21 e PacBrew ====="
           git clone https://github.com/iHaiDeeZ/SMW smw
           git -C smw checkout "$SMW_REF"
           sudo bash smw/scripts/install-build-deps.sh
 
       - name: SDK (libc++ e RADV) e Vulkan-Headers
         run: |
-          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          echo "===== ETAPA: SDK (libc++ e RADV) e Vulkan-Headers ====="
           curl -sSfL "$SDK_URL" -o sdk.tar.xz
           echo "$SDK_SHA256  sdk.tar.xz" | sha256sum -c -
           tar -xJf sdk.tar.xz
@@ -36,8 +32,6 @@ jobs:
 
       - name: Código do teste
         run: |
-          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          echo "===== ETAPA: Código do teste ====="
           mkdir app
           python3 - <<'PYEOF'
           patch = open('smw/patches/wonder-ps4.patch', encoding='utf-8').read()
@@ -274,16 +268,12 @@ jobs:
 
       - name: Compilar eboot.bin
         run: |
-          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          echo "===== ETAPA: Compilar eboot.bin ====="
           cd app
           SMW="$GITHUB_WORKSPACE/smw" SDK="$GITHUB_WORKSPACE/smw-ps4-sdk" VKH="$GITHUB_WORKSPACE/vkh" \
             OO=/opt/pacbrew/ps4/openorbis bash build.sh
 
       - name: Montar o .pkg
         run: |
-          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          echo "===== ETAPA: Montar o .pkg ====="
           # O PkgTool.Core do toolchain precisa do OpenSSL 1.1, que o Ubuntu 24.04 não traz.
           curl -sSfLO https://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
           echo "09ee28588a1fb5613ddc6c26a992d5a76931b3cf22c022930da413a5e580599e  libssl1.1_1.1.1f-1ubuntu2_amd64.deb" | sha256sum -c -
@@ -301,9 +291,3 @@ jobs:
           name: witch-time-test-pkg
           path: app/out/*.pkg
           if-no-files-found: error
-      - name: Guardar o log do erro
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: log-do-erro
-          path: build.log
